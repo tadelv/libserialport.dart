@@ -3,7 +3,7 @@ name: Native reader proof
 on:
   pull_request:
   push:
-    branches: [main, fix/reader-isolate-uhandled-throw]
+    branches: [main, fix/reader-isolate-uhandled-throw, codex/serial-worker-shutdown, chore/retro-native-serial-ci]
 
 permissions:
   contents: read
