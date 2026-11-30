@@ -32,7 +32,9 @@ def run(root, control):
         command += ['test/reader_native_test.dart', '--plain-name', 'default timeout joins a started worker while paused']
     else:
         command += ['test/reader_test.dart', 'test/reader_native_test.dart']
-    result = subprocess.run(command, cwd=root, env={**os.environ, 'LIBSERIALPORT_PATH': str(library)},
+    result = subprocess.run(command, cwd=root, env={**os.environ,
+                            'LIBSERIALPORT_PATH': str(library),
+                            'LIBSERIALPORT_READER_TEST_SHIM': str(library)},
                             capture_output=True, text=True, timeout=180)
     print(result.stdout, end='')
     print(result.stderr, end='', file=sys.stderr)

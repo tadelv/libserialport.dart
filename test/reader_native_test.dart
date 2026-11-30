@@ -6,7 +6,13 @@ import 'package:libserialport/libserialport.dart';
 import 'package:test/test.dart';
 
 void main() {
-  final shim = DynamicLibrary.open(Platform.environment['LIBSERIALPORT_PATH']!);
+  final shimPath = Platform.environment['LIBSERIALPORT_READER_TEST_SHIM'];
+  if (shimPath == null) {
+    test('native reader tests require a shim', () {},
+        skip: 'Run python3 tool/test_reader_native.py');
+    return;
+  }
+  final shim = DynamicLibrary.open(shimPath);
   final calls = shim
       .lookupFunction<Uint32 Function(), int Function()>('reader_test_calls');
   final active = shim
