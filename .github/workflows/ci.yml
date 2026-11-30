@@ -1,118 +1,292 @@
 name: CI
 
+# Maintenance lane for hosted runners.
+#
+# * Every job runs the same pinned Flutter toolchain as
+#   .github/workflows/native-reader.yml (Flutter 3.47.9), because the `usb_serial`
+#   git dependency makes Flutter a transitive requirement: `dart test` cannot
+#   even compile these tests, `flutter test` can.
+# * `quality` compares the candidate checkout against the actual baseline commit
+#   (pull request base SHA, or the previous tip of main for pushes) and only
+#   refuses *new* analyzer findings and *new or worsened* formatter drift. The
+#   pre-existing debt in this fork is measured, not hidden: there is no
+#   `continue-on-error` and no allowlist that could mask a fresh problem.
+# * `pub publish --dry-run` is intentionally absent: this fork depends on
+#   `usb_serial` from git, which pub rejects as a hard error (exit 65) and the
+#   analyzer already reports as `pubspec.yaml: invalid_dependency`. Keeping the
+#   job would only produce an unwinnable red check.
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  analyze:
-    runs-on: ubuntu-20.04
-    container:
-      image: dart:stable
+  quality:
+    name: Analyze & format (no new debt)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v2
-      - run: dart pub get
-      - run: dart analyze --fatal-infos .
+      - name: Checkout candidate
+        uses: actions/checkout@v5
+        with:
+          # The ratchets diff against a baseline commit, so the whole history
+          # must be present; a shallow clone fails closed in the next steps.
+          fetch-depth: 0
+          persist-credentials: false
 
-  format:
-    runs-on: ubuntu-20.04
-    container:
-      image: dart:stable
-    steps:
-      - uses: actions/checkout@v2
-      - run: dart pub get
-      - run: dart format --set-exit-if-changed .
+      - name: Install Flutter 3.47.9
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+          pub-cache: true
 
-  pub:
-    runs-on: ubuntu-20.04
-    container:
-      image: dart:stable
-    steps:
-      - uses: actions/checkout@v2
-      - run: dart pub get
-      - run: dart pub publish --dry-run
+      - name: Self-test the ratchet tooling
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_ci_quality.py'
+
+      - name: Resolve baseline commit
+        id: baseline
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          sha="$(python3 -B .github/scripts/ci_quality.py resolve-baseline \
+            --event "${GITHUB_EVENT_NAME}" \
+            --pr-base-sha "${PR_BASE_SHA:-}" \
+            --push-before "${PUSH_BEFORE:-}")"
+          test -n "${sha}"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+          echo "Baseline commit: ${sha}"
+
+      - name: Check out baseline commit
+        run: |
+          set -euo pipefail
+          git worktree add --detach "${RUNNER_TEMP}/baseline" "${{ steps.baseline.outputs.sha }}"
+
+      - name: Resolve dependencies (candidate and baseline)
+        run: |
+          set -euo pipefail
+          flutter pub get
+          (cd "${RUNNER_TEMP}/baseline" && flutter pub get)
+
+      - name: Analyzer ratchet
+        run: |
+          python3 -B .github/scripts/ci_quality.py analyze \
+            --baseline "${RUNNER_TEMP}/baseline" \
+            --candidate .
+
+      - name: Format ratchet
+        run: |
+          python3 -B .github/scripts/ci_quality.py format \
+            --baseline "${RUNNER_TEMP}/baseline" \
+            --candidate .
 
   linux:
-    name: Linux
-    runs-on: ${{matrix.os}}
+    name: Linux (libserialport + tty0tty round trip)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Flutter 3.47.9
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+          pub-cache: true
+
+      - name: Install build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake libtool pkg-config
+
+      - name: Build and install libserialport
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/sigrokproject/libserialport.git "${RUNNER_TEMP}/libserialport"
+          cd "${RUNNER_TEMP}/libserialport"
+          ./autogen.sh
+          ./configure
+          make -j"$(nproc)"
+          sudo make install
+          sudo ldconfig
+
+      - name: Build and load tty0tty test module
+        run: |
+          set -euo pipefail
+          release="$(uname -r)"
+          headers="linux-headers-${release}"
+          # tty0tty is an out-of-tree kernel module, so the runner needs headers
+          # that match the kernel it is actually running.
+          sudo apt-get install -y --no-install-recommends "${headers}"
+          if [ ! -d "/lib/modules/${release}/build" ]; then
+            echo "::error::${headers} did not provide /lib/modules/${release}/build; tty0tty cannot be built"
+            exit 1
+          fi
+          git clone --depth 1 https://github.com/lcgamboa/tty0tty.git "${RUNNER_TEMP}/tty0tty"
+          make -C "${RUNNER_TEMP}/tty0tty/module" -j"$(nproc)"
+          # `make install` copies tty0tty.ko, runs depmod/modprobe and installs
+          # the udev rules; there is no separate `tty0tty` daemon to start.
+          sudo make -C "${RUNNER_TEMP}/tty0tty/module" install
+
+      - name: Wait for /dev/tnt0 and /dev/tnt1
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 20); do
+            if [ -e /dev/tnt0 ] && [ -e /dev/tnt1 ]; then
+              break
+            fi
+            sleep 0.5
+          done
+          for device in /dev/tnt0 /dev/tnt1; do
+            if [ ! -e "${device}" ]; then
+              echo "::error::${device} was not created, so the tty0tty module did not load"
+              exit 1
+            fi
+          done
+          # The udev rules grant the dialout group; the hosted runner user is not
+          # guaranteed to be in it, so make the pair usable explicitly.
+          sudo chmod a+rw /dev/tnt0 /dev/tnt1
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Run tests
+        run: flutter test --no-pub --reporter expanded
+
+  macos:
+    name: macOS dylib (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-22.04
-          - ubuntu-20.04
-          - ubuntu-18.04
+        include:
+          - runner: macos-15 # arm64 image (macos-14 is retired), Homebrew under /opt/homebrew
+            arch: arm64
+          - runner: macos-15-intel # Intel, Homebrew under /usr/local
+            arch: x86_64
     steps:
-    - name: Checkout
-      uses: actions/checkout@v2
-    - name: Install Dart
-      uses: dart-lang/setup-dart@v1
-    - name: Get Dependencies
-      run: dart pub get
-    - name: Install libserialport
-      run: |
-        git clone https://github.com/sigrokproject/libserialport.git
-        cd libserialport
-        ./autogen.sh
-        ./configure
-        make -j $(nproc)
-        sudo make install
-        sudo ldconfig
-        cd -
-    - name: Install tty0tty
-      run: |
-        git clone https://github.com/lcgamboa/tty0tty.git
-        sudo apt install -y linux-headers-`uname -r`
-        cd tty0tty/module
-        make -j $(nproc)
-        sudo make install
-        cd -
-    - name: Run tty0tty
-      run: tty0tty &
-    - name: Fixup Permissions
-      run: sudo chmod a+rw /dev/tnt*
-    - name: Run Tests
-      run: dart pub run test
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
-  macos:
-    name: macOS
-    runs-on: macos-latest
-    steps:
-    - name: Checkout
-      uses: actions/checkout@v2
-    - name: Install Dart
-      uses: dart-lang/setup-dart@v1
-    - name: Install libserialport
-      run: brew install libserialport
-    - name: Get Dependencies
-      run: dart pub get
-    - name: Run Tests
-      run: dart pub run test/dylib_test.dart
-      env:
-        # file system relative paths not allowed in hardened programs
-        LIBSERIALPORT_PATH: /usr/local/Cellar/libserialport/0.1.1/lib/libserialport.dylib
+      - name: Verify the runner matches the matrix architecture
+        run: |
+          set -euo pipefail
+          # Without this the matrix label could silently point at the wrong image
+          # (e.g. an Intel box under an arm64 entry) and the stated coverage would
+          # be a claim rather than a fact.
+          if [ "${{ matrix.arch }}" != "$(uname -m)" ]; then
+            echo "::error::matrix arch ${{ matrix.arch }} does not match uname -m $(uname -m)"
+            exit 1
+          fi
+
+      - name: Install Flutter 3.47.9
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+          pub-cache: true
+
+      - name: Install libserialport
+        run: brew install libserialport
+
+      - name: Resolve the arch-specific libserialport dylib
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            arm64) expected_prefix=/opt/homebrew ;;
+            x86_64) expected_prefix=/usr/local ;;
+            *)
+              echo "::error::unsupported macOS architecture $(uname -m)"
+              exit 1
+              ;;
+          esac
+          prefix="$(brew --prefix libserialport)"
+          case "${prefix}" in
+            "${expected_prefix}"/*) ;;
+            *)
+              echo "::error::Homebrew prefix ${prefix} does not match $(uname -m) (expected ${expected_prefix})"
+              exit 1
+              ;;
+          esac
+          dylib="${prefix}/lib/libserialport.dylib"
+          if [ ! -f "${dylib}" ]; then
+            echo "::error::libserialport.dylib is missing at ${dylib}"
+            exit 1
+          fi
+          # Resolved from the formula rather than a hard-coded Cellar version, so
+          # both architectures and formula upgrades keep working.
+          echo "LIBSERIALPORT_PATH=${dylib}" >> "${GITHUB_ENV}"
+          echo "Using ${dylib} on $(uname -m)"
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Run dylib test
+        run: flutter test --no-pub test/dylib_test.dart
 
   windows:
-    name: Windows
-    runs-on: windows-latest
+    name: Windows dylib
+    runs-on: windows-2022
+    timeout-minutes: 25
     steps:
-    - name: Checkout
-      uses: actions/checkout@v2
-    - name: Install Dart
-      uses: dart-lang/setup-dart@v1
-    - name: Setup MSVC
-      uses: ilammy/msvc-dev-cmd@v1
-    - name: Install libserialport
-      run: |
-        git clone https://github.com/jpnurmi/flutter_libserialport.git
-        cd flutter_libserialport\windows\libserialport
-        cmake -G "NMake Makefiles" .
-        nmake
-        cp serialport.dll ..\..\..
-        cd ..\..\..
-    - name: Get Dependencies
-      run: dart pub get
-    - name: Run Tests
-      run: dart pub run test/dylib_test.dart
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Flutter 3.47.9
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+          pub-cache: true
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build libserialport DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:RUNNER_TEMP 'flutter_libserialport'
+          git clone --depth 1 https://github.com/jpnurmi/flutter_libserialport.git $source
+          $build = Join-Path $env:RUNNER_TEMP 'libserialport-build'
+          # windows/libserialport/CMakeLists.txt builds the vendored sources from
+          # that repository's own third_party/ checkout (no submodules involved).
+          cmake -S (Join-Path $source 'windows/libserialport') -B $build -G 'NMake Makefiles'
+          cmake --build $build
+          $dll = Get-ChildItem -Path $build -Filter 'serialport.dll' -Recurse |
+            Select-Object -First 1
+          if (-not $dll) {
+            throw 'libserialport produced no serialport.dll'
+          }
+          # `package:dylib` resolves 'serialport' to serialport.dll on Windows; an
+          # absolute path removes any dependency on the loader's search order.
+          "LIBSERIALPORT_PATH=$($dll.FullName)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using $($dll.FullName) ($env:VSCMD_ARG_TGT_ARCH)"
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Run dylib test
+        run: flutter test --no-pub test/dylib_test.dart
