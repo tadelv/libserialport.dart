@@ -12,11 +12,12 @@ debt:
   shifts (and fixes, and removals) pass while a new finding or an extra
   occurrence of an existing finding fails.
 * ``format`` - compare formatter drift as normalised content (hunk offsets and
-  line numbers are ignored but trailing whitespace is kept, because the
-  formatter strips it), so an already drifted file may be fixed or shifted but
-  may not gain new or worse drift. A file that is clean in the baseline may
-  never drift. The formatter's own output is validated (summary line plus one
-  ``Changed`` record per reported file) instead of being trusted when empty.
+  line numbers are ignored but trailing whitespace and a missing final newline
+  are kept, because the formatter strips the one and adds the other), so an
+  already drifted file may be fixed or shifted but may not gain new or worse
+  drift. A file that is clean in the baseline may never drift. The formatter's
+  own output is validated (summary line plus one ``Changed`` record per
+  reported file) instead of being trusted when empty.
 
 Both commands fail closed: if a checkout is missing/unreadable, or if the Dart
 tool cannot be run, exits with a status a completed run never produces, crashes,
@@ -58,6 +59,9 @@ ANALYZE_RETURNCODES = (0, 2, 3)
 # Real `dart format --output=none .` output: one `Changed <path>` record per
 # reformatted file plus `Formatted N files (M changed) in S seconds.`
 _FORMAT_SUMMARY = re.compile(r"^Formatted (\d+) files? \((\d+) (?:changed|changes)\)")
+# Mirrors the marker diff(1) prints. A missing final newline is drift like any
+# other (`dart format` adds it), so it has to be part of the compared line.
+NO_EOL_MARKER = "\\ No newline at end of file"
 REPORT_LIMIT = 40
 
 
@@ -80,6 +84,7 @@ class FormatKey(NamedTuple):
     file: str
     sign: str  # "-" original line, "+" formatted line
     text: str
+    ending: str  # "" for a newline-terminated line, NO_EOL_MARKER otherwise
 
 
 def _dart() -> str:
@@ -161,24 +166,52 @@ def analyze_findings(tree: Path) -> tuple[collections.Counter, dict]:
     return counts, locations
 
 
-def _drift_entries(original: str, formatted: str) -> list[tuple[str, str, int]]:
+def _split_lines(text: str) -> list[str]:
+    """Split on LF while keeping each line's terminator.
+
+    ``str.splitlines()`` hides whether the last line ended with a newline, so a
+    file whose only drift is a missing final newline compared equal to its
+    formatted output: the comparison produced no entries and the ratchet failed
+    closed with a bogus "formatter changed nothing" tool error instead of
+    reporting the real drift (or, in an already drifted file, silently absorbed
+    the extra newline into existing debt).
+    """
+    parts = text.split("\n")
+    tail = parts.pop()
+    lines = [f"{part}\n" for part in parts]
+    if tail:
+        lines.append(tail)
+    return lines
+
+
+def _line_fields(line: str) -> tuple[str, str]:
+    """Split one compared line into the ``(text, ending marker)`` report key."""
+    if line.endswith("\n"):
+        return line[:-1], ""
+    return line, NO_EOL_MARKER
+
+
+def _drift_entries(original: str, formatted: str) -> list[tuple[str, str, int, str]]:
     """Content-level (offset independent) drift between the two versions.
 
     Trailing whitespace is kept: `dart format` strips it, so a line that only
     lost its trailing spaces *is* real drift and must not collapse into "the
     formatter changed nothing", which would turn a comparison into a tool error.
+    The final newline is kept for the same reason: `dart format` adds it.
     """
-    left = original.splitlines()
-    right = formatted.splitlines()
-    entries: list[tuple[str, str, int]] = []
+    left = _split_lines(original)
+    right = _split_lines(formatted)
+    entries: list[tuple[str, str, int, str]] = []
     matcher = difflib.SequenceMatcher(a=left, b=right, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag == "equal":
             continue
         for offset, line in enumerate(left[i1:i2]):
-            entries.append(("-", line, i1 + offset + 1))
+            text, ending = _line_fields(line)
+            entries.append(("-", text, i1 + offset + 1, ending))
         for line in right[j1:j2]:
-            entries.append(("+", line, i1 + 1))
+            text, ending = _line_fields(line)
+            entries.append(("+", text, i1 + 1, ending))
     return entries
 
 
@@ -258,8 +291,8 @@ def format_drift(tree: Path) -> tuple[collections.Counter, dict]:
             raise QualityError(
                 f"formatter reported drift for {relative_path!r} but produced identical output; refusing to pass"
             )
-        for sign, text, lineno in entries:
-            key = FormatKey(relative_path, sign, text)
+        for sign, text, lineno, ending in entries:
+            key = FormatKey(relative_path, sign, text, ending)
             counts[key] += 1
             locations.setdefault(key, f"{relative_path}:{lineno}")
     return counts, locations
@@ -268,7 +301,8 @@ def format_drift(tree: Path) -> tuple[collections.Counter, dict]:
 def _describe(key) -> str:
     if isinstance(key, AnalyzeKey):
         return f"{key.severity} {key.code}: {key.message}"
-    return f"formatter drift line {key.sign} {key.text!r}"
+    marker = f" {key.ending}" if key.ending else ""
+    return f"formatter drift line {key.sign} {key.text!r}{marker}"
 
 
 def _report(command: str, excess: collections.Counter, locations: dict) -> int:

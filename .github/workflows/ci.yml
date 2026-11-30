@@ -175,7 +175,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15 # arm64 image (macos-14 is retired), Homebrew under /opt/homebrew
+          # `macos-26` is the current arm64 label ("macOS 26 Arm64" image,
+          # Homebrew under /opt/homebrew). The previous `macos-15` arm64 label
+          # never acquired a runner - the job sat in the queue and the run ended
+          # with a capacity annotation rather than a result.
+          - runner: macos-26
             arch: arm64
           - runner: macos-15-intel # Intel, Homebrew under /usr/local
             arch: x86_64

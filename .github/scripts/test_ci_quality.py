@@ -447,6 +447,56 @@ class FormatRatchetTest(RatchetTestCase):
         self.assertEqual(code, 0, "hunk offsets must be ignored")
         self.assertIn("no new debt", out)
 
+    def test_existing_missing_final_newline_passes(self):
+        # The formatter adds the missing final newline, so a file that already
+        # lacks it carries the same debt on both sides. Dropping the newline
+        # from the comparison instead made the two sides look identical, which
+        # turned this pre-existing debt into a tool error (exit 2).
+        spec = self.format_spec(["lib/a.dart"], {"lib/a.dart": "int a = 1;\n"})
+        code, out, err = self.run_format(
+            {"lib/a.dart": "int a = 1;"}, {"lib/a.dart": "int a = 1;"}, spec, spec
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("no new debt", out)
+
+    def test_fixing_the_missing_final_newline_passes(self):
+        code, out, err = self.run_format(
+            {"lib/a.dart": "int a = 1;"},
+            {"lib/a.dart": "int a = 1;\n"},
+            self.format_spec(["lib/a.dart"], {"lib/a.dart": "int a = 1;\n"}),
+            self.format_spec(),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("no new debt", out)
+
+    def test_dropping_the_final_newline_fails_as_new_debt(self):
+        code, _, err = self.run_format(
+            {"lib/a.dart": "int a = 1;\n"},
+            {"lib/a.dart": "int a = 1;"},
+            self.format_spec(),
+            self.format_spec(["lib/a.dart"], {"lib/a.dart": "int a = 1;\n"}),
+        )
+        self.assertEqual(code, 1, err)
+        # Exit 1 with the drift report: a tool error would exit 2.
+        self.assertNotIn("error:", err)
+        self.assertIn("lib/a.dart", err)
+        self.assertIn("No newline at end of file", err)
+
+    def test_dropping_the_final_newline_in_drifted_file_fails_as_new_debt(self):
+        # The EOF marker has to be part of the compared key, otherwise a file
+        # that was already drifted absorbs the extra missing newline into its
+        # existing debt and the ratchet stays green.
+        spec = self.format_spec(["lib/a.dart"], {"lib/a.dart": "int a = 1;\n"})
+        code, _, err = self.run_format(
+            {"lib/a.dart": "int  a = 1;\n"},
+            {"lib/a.dart": "int  a = 1;"},
+            spec,
+            spec,
+        )
+        self.assertEqual(code, 1, err)
+        self.assertNotIn("error:", err)
+        self.assertIn("No newline at end of file", err)
+
     def test_unparseable_source_fails_closed(self):
         spec = self.format_spec(rc=65)
         spec["format_none"]["stdout"] = "Could not format because the source could not be parsed:\n"

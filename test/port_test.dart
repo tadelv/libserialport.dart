@@ -6,6 +6,10 @@ import 'package:test/test.dart';
 
 const EBUSY = 16; // Device or resource busy
 
+/// Milliseconds a blocking native read/write may wait before the round trip is
+/// considered failed. Without a bound a stuck pty pair hangs the whole job.
+const int ioTimeout = 1000;
+
 int? get lastError => SerialPort.lastError?.errorCode;
 String? get lastReason => SerialPort.lastError?.message;
 Matcher get throwsError => throwsA(TypeMatcher<SerialPortError>());
@@ -55,8 +59,8 @@ void main() {
     expect(await tnt1.openWrite(), isTrue, reason: lastReason);
 
     final bytes = Uint8List.fromList([1, 2, 3]);
-    expect(await tnt1.write(bytes), bytes.length);
-    expect(await tnt0.read(bytes.length), equals(bytes));
+    expect(await tnt1.write(bytes, timeout: ioTimeout), bytes.length);
+    expect(await tnt0.read(bytes.length, timeout: ioTimeout), equals(bytes));
 
     expect(await tnt0.close(), isTrue, reason: lastReason);
     expect(await tnt1.close(), isTrue, reason: lastReason);
@@ -78,13 +82,28 @@ void main() {
   });
 
   test('busy', () async {
-    final tnt0 = createPort('/dev/tnt0');
+    // Two independently allocated instances: the one that owns the device and a
+    // competing opener. Re-opening a single instance would overwrite its native
+    // descriptor, so the handle that this test is meant to prove unreachable
+    // would leak with no instance left to close it, and the check would exercise
+    // the library's state machine instead of the device's exclusive open.
+    final owner = createPort('/dev/tnt0');
+    final competitor = createPort('/dev/tnt0');
 
-    expect(await tnt0.openRead(), isTrue, reason: lastReason);
+    expect(await owner.openRead(), isTrue, reason: lastReason);
 
-    expect(await tnt0.openRead(), isFalse, reason: lastReason);
+    expect(await competitor.openRead(), isFalse, reason: lastReason);
     expect(lastError, equals(EBUSY));
+    expect(
+      competitor.isOpen,
+      isFalse,
+      reason: 'a rejected open must not leave the port open',
+    );
 
-    await tnt0.close();
+    expect(await owner.close(), isTrue, reason: lastReason);
+
+    // The device is usable again once the owner released it.
+    expect(await competitor.openRead(), isTrue, reason: lastReason);
+    expect(await competitor.close(), isTrue, reason: lastReason);
   });
 }
