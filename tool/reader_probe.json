@@ -1,0 +1,7 @@
+{
+  "criterion": "Unsigned native timeout overflow is rejected before native I/O; default-timeout shutdown still joins a started, paused worker",
+  "invariant": ["python3", "tool/test_reader_native.py"],
+  "counterexample": ["python3", "tool/test_reader_native.py", "--unguarded"],
+  "control": ["python3", "tool/test_reader_native.py", "--unguarded", "--valid-control"],
+  "failure_markers": ["NATIVE_TIMEOUT_OVERFLOW", "Actual: <0>"]
+}

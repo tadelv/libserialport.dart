@@ -1,0 +1,57 @@
+name: Native reader proof
+
+on:
+  pull_request:
+  push:
+    branches: [main, fix/reader-isolate-uhandled-throw, codex/serial-worker-shutdown, chore/retro-native-serial-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  reader:
+    name: Reader timeout / native shutdown
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+          pub-cache: true
+      - name: Install dependencies
+        run: flutter pub get
+      - name: Test evidence validation
+        run: python3 -B -m unittest discover -s tool -p test_reader_evidence.py
+      - name: Ordinary discovery without native shim opt-in
+        run: |
+          env -u LIBSERIALPORT_READER_TEST_SHIM -u LIBSERIALPORT_PATH flutter test --no-pub --reporter expanded --name 'reader timeout|native reader'
+          env -u LIBSERIALPORT_READER_TEST_SHIM LIBSERIALPORT_PATH=/nonexistent/libserialport.so flutter test --no-pub --reporter expanded --name 'reader timeout|native reader'
+      - name: Protected reader checks
+        run: python3 tool/test_reader_native.py
+      - name: Prove overflow protection is tested
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/native-reader
+          set +e
+          python3 tool/test_reader_native.py --unguarded > build/native-reader/counterexample.log 2>&1
+          status=$?
+          set -e
+          test "$status" -eq 1
+          grep -Fq 'NATIVE_TIMEOUT_OVERFLOW' build/native-reader/counterexample.log
+          grep -Fq 'Actual: <0>' build/native-reader/counterexample.log
+      - name: Adjacent valid native control
+        run: python3 tool/test_reader_native.py --unguarded --valid-control
+      - name: Upload overflow evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reader-timeout-counterexample
+          path: build/native-reader/counterexample.log
+          if-no-files-found: ignore
+          retention-days: 7
