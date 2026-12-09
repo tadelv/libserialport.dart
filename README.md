@@ -43,9 +43,14 @@ that utilizes Flutter's build system to build and deploy `libserialport` on all 
    (CocoaPods). Only frameworks that are present are considered, and when both
    are present SwiftPM wins. The paths are absolute, so they do not depend on the
    current directory and keep working when the application is relocated or when
-   its path contains spaces. The framework lookup does not depend on the
-   environment, so it also works when `Platform.environment` was already read
-   before the library was loaded.
+   its path contains spaces. These candidates are derived only when the
+   executable runs from the `<name>.app/Contents/MacOS/<executable>` layout of a
+   macOS application bundle - the names of the application and of its executable
+   do not have to match, and no other bundle file is required. A standalone
+   executable does not pick up a `Frameworks` directory that happens to sit next
+   to it, and uses the platform default instead. The framework lookup does not
+   depend on the environment, so it also works when `Platform.environment` was
+   already read before the library was loaded.
 3. Otherwise the platform default (`libserialport.dylib` on macOS,
    `libserialport.so` on Linux and Android, `serialport.dll` on Windows), resolved
    exactly as `package:dylib` has always resolved it.
