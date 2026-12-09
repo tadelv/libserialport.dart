@@ -23,17 +23,111 @@
  */
 
 import 'dart:ffi' as ffi;
+import 'dart:io' show Directory, File, Platform;
 
 import 'package:dylib/dylib.dart';
 import 'package:libserialport/src/bindings.dart';
 
+/// The developer override, as a `--dart-define=LIBSERIALPORT_PATH=...`
+/// compile-time define or as the environment variable of the same name.
+const String _overrideName = 'LIBSERIALPORT_PATH';
+
+/// Whether the override was passed as a compile-time define, and its value.
+///
+/// These are read in a constant context on purpose: a non-constant
+/// `String.fromEnvironment` call (the one `package:dylib` makes) is folded by
+/// neither AOT compilers nor `flutter test`, so the define would be invisible
+/// there. `bool.hasEnvironment` keeps an empty define distinguishable from a
+/// missing one.
+const bool _overrideDefined = bool.hasEnvironment(_overrideName);
+const String _overrideValue = String.fromEnvironment(_overrideName);
+
+/// The frameworks that `flutter_libserialport` bundles into a macOS
+/// application, relative to `Contents/Frameworks` (the `../Frameworks/...`
+/// paths seen from `Contents/MacOS`), in precedence order: SwiftPM first, then
+/// CocoaPods.
+const List<String> _bundledFrameworks = <String>[
+  'flutter-libserialport.framework/flutter-libserialport',
+  'libserialport.framework/libserialport',
+];
+
 LibSerialPort? _dylib;
 LibSerialPort get dylib {
-  return _dylib ??= LibSerialPort(ffi.DynamicLibrary.open(
-    resolveDylibPath(
-      'serialport',
-      dartDefine: 'LIBSERIALPORT_PATH',
-      environmentVariable: 'LIBSERIALPORT_PATH',
-    ),
-  ));
+  return _dylib ??= LibSerialPort(
+    ffi.DynamicLibrary.open(_resolveDylibPath()),
+  );
+}
+
+String _resolveDylibPath() {
+  // Windows, Linux and Android keep the original lookup untouched.
+  return Platform.isMacOS ? _macOSDylibPath() : _standaloneDylibPath();
+}
+
+/// The developer override, then the framework bundled next to
+/// [Platform.resolvedExecutable] (SwiftPM before CocoaPods, chosen by presence
+/// only), then the standalone library.
+///
+/// The selected library is opened as it is: when it cannot be loaded the error
+/// is reported instead of being masked by another bundled framework or by the
+/// standalone library.
+String _macOSDylibPath() {
+  final override = _macOSOverride();
+  if (override.isNotEmpty) {
+    return override;
+  }
+
+  // Absolute, so it does not depend on the current directory and keeps working
+  // when the application is relocated or its path contains spaces.
+  final contents = File(Platform.resolvedExecutable).parent.parent.path;
+  for (final relative in _bundledFrameworks) {
+    final path = '$contents/Frameworks/$relative';
+    if (File(path).existsSync()) {
+      return path;
+    }
+  }
+
+  // An empty define hides the environment variable, so the variable is not
+  // consulted again here. An empty value resolves to the bare platform library
+  // name, which is what `package:dylib` produces for it either way.
+  return _overrideDefined
+      ? resolveDylibName('serialport')
+      : _standaloneDylibPath();
+}
+
+/// The lookup this package has always used.
+String _standaloneDylibPath() {
+  return resolveDylibPath(
+    'serialport',
+    dartDefine: _overrideName,
+    environmentVariable: _overrideName,
+  );
+}
+
+/// The developer override on macOS as a library path, or `''` when none is set.
+///
+/// A compile-time define wins over the environment variable, and an empty
+/// define disables the override instead of unmasking the variable. A non-empty
+/// value follows the `package:dylib` conventions: an existing file is used as
+/// it is, an existing directory gets the platform library name appended, and
+/// anything else is a library name.
+String _macOSOverride() {
+  final value = _overrideDefined
+      ? _overrideValue
+      : Platform.environment[_overrideName] ?? '';
+  if (value.isEmpty) {
+    return '';
+  }
+
+  if (File(value).existsSync()) {
+    return value;
+  }
+  final library = resolveDylibName('serialport');
+  if (Directory(value).existsSync()) {
+    final separator = Platform.pathSeparator;
+    final directory = value.endsWith(separator)
+        ? value.substring(0, value.length - 1)
+        : value;
+    return '$directory$separator$library';
+  }
+  return resolveDylibName(value);
 }

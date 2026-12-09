@@ -24,6 +24,35 @@ platforms, but in case you are building a Flutter app instead of a pure Dart app
 a ready-made drop-in solution called [`flutter_libserialport`](https://pub.dev/packages/flutter_libserialport)
 that utilizes Flutter's build system to build and deploy `libserialport` on all supported platforms:
 
+## Finding the library
+
+`libserialport` is opened with `dart:ffi` in this order of precedence:
+
+1. `LIBSERIALPORT_PATH`, as a `--dart-define` compile-time value, or - when no
+   define was passed - as a startup environment variable. The value follows
+   `package:dylib`'s conventions: an existing file is used as it is, an existing
+   directory gets the platform library file name appended, and anything else is
+   treated as a library name. On macOS an empty value (an empty define included)
+   disables the override, and the define is read in a constant context so it is
+   visible to release (AOT) builds and to `flutter test`; the other platforms
+   resolve it with `package:dylib` exactly as before.
+2. On macOS, a framework that [`flutter_libserialport`](https://pub.dev/packages/flutter_libserialport)
+   bundled into the running application, derived from the directory of
+   `Platform.resolvedExecutable`: `../Frameworks/flutter-libserialport.framework/flutter-libserialport`
+   (Swift Package Manager) first, then `../Frameworks/libserialport.framework/libserialport`
+   (CocoaPods). Only frameworks that are present are considered, and when both
+   are present SwiftPM wins. The paths are absolute, so they do not depend on the
+   current directory and keep working when the application is relocated or when
+   its path contains spaces. The framework lookup does not depend on the
+   environment, so it also works when `Platform.environment` was already read
+   before the library was loaded.
+3. Otherwise the platform default (`libserialport.dylib` on macOS,
+   `libserialport.so` on Linux and Android, `serialport.dll` on Windows), resolved
+   exactly as `package:dylib` has always resolved it.
+
+A library that was selected and cannot be opened is reported as an error: there
+is no silent fallback to another bundled framework or to the platform default.
+
 ## Usage
 
 ```dart
