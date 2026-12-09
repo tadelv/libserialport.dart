@@ -67,6 +67,11 @@ String _resolveDylibPath() {
 /// [Platform.resolvedExecutable] (SwiftPM before CocoaPods, chosen by presence
 /// only), then the standalone library.
 ///
+/// Bundled frameworks are only looked up for an executable in the
+/// `<name>.app/Contents/MacOS/<executable>` layout of a packaged application: a
+/// standalone executable never picks up a `Frameworks` directory that happens
+/// to sit next to it.
+///
 /// The selected library is opened as it is: when it cannot be loaded the error
 /// is reported instead of being masked by another bundled framework or by the
 /// standalone library.
@@ -78,11 +83,13 @@ String _macOSDylibPath() {
 
   // Absolute, so it does not depend on the current directory and keeps working
   // when the application is relocated or its path contains spaces.
-  final contents = File(Platform.resolvedExecutable).parent.parent.path;
-  for (final relative in _bundledFrameworks) {
-    final path = '$contents/Frameworks/$relative';
-    if (File(path).existsSync()) {
-      return path;
+  final contents = _applicationContents();
+  if (contents != null) {
+    for (final relative in _bundledFrameworks) {
+      final path = '${contents.path}/Frameworks/$relative';
+      if (File(path).existsSync()) {
+        return path;
+      }
     }
   }
 
@@ -92,6 +99,37 @@ String _macOSDylibPath() {
   return _overrideDefined
       ? resolveDylibName('serialport')
       : _standaloneDylibPath();
+}
+
+/// The `Contents` directory of the application bundle that
+/// [Platform.resolvedExecutable] belongs to, or `null` when the executable does
+/// not run from the `<name>.app/Contents/MacOS/<executable>` layout of a
+/// packaged macOS application - a standalone executable, for example.
+///
+/// Only the names of these three ancestors are inspected: the application and
+/// the executable may have different names, and no incidental bundle file is
+/// required.
+Directory? _applicationContents() {
+  final macos = File(Platform.resolvedExecutable).parent;
+  if (_basename(macos.path) != 'MacOS') {
+    return null;
+  }
+  final contents = macos.parent;
+  if (_basename(contents.path) != 'Contents') {
+    return null;
+  }
+  final application = contents.parent;
+  if (!_basename(application.path).endsWith('.app')) {
+    return null;
+  }
+  return contents;
+}
+
+/// The last segment of [path].
+String _basename(String path) {
+  final separator = Platform.pathSeparator;
+  final index = path.lastIndexOf(separator);
+  return index == -1 ? path : path.substring(index + 1);
 }
 
 /// The lookup this package has always used.
